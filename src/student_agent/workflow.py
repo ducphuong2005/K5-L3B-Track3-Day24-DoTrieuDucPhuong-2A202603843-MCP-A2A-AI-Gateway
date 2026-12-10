@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -35,6 +36,70 @@ def _cents(amount: int | float) -> int:
 class PaymentFinding:
     issue: str
     refunds: list[tuple[str, int]]  # entity ID and amount in BRL cents
+
+
+def _timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    date = datetime.fromisoformat(value)
+    return date if date.tzinfo else date.replace(tzinfo=UTC)
+
+
+def _verification_failure(
+    output: dict[str, Any], evidence: dict[str, dict[str, Any]]
+) -> str | None:
+    refs = output["evidence_refs"]
+    if len(refs) != len(set(refs)) or not set(refs) <= evidence.keys():
+        return "INVALID_EVIDENCE_REFS"
+
+    assessment = output["assessment"]
+    issue = assessment["primary_issue"]
+    confidence = assessment["confidence"]
+    status = assessment["case_status"]
+    financial = output["financial_resolution"]
+    lines = financial["refund_lines"]
+    total = _cents(financial["recommended_refund_brl"])
+    if total != sum(_cents(line["amount_brl"]) for line in lines):
+        return "REFUND_TOTAL_MISMATCH"
+    if status == "action_required" and not output["resolution_actions"]:
+        return "MISSING_RESOLUTION_ACTION"
+    if status != "action_required" and (total or lines):
+        return "UNEXPECTED_REFUND"
+    if not 0 <= confidence <= 1:
+        return "INVALID_CONFIDENCE"
+    if issue == "insufficient_evidence":
+        if confidence > 0.3 or status != "needs_investigation":
+            return "INSUFFICIENT_EVIDENCE_OVERSTATED"
+    elif not refs:
+        return "MISSING_SUPPORTING_EVIDENCE"
+
+    known: dict[str, set[str]] = {
+        "order_ids": set(), "item_ids": set(), "seller_ids": set(),
+        "payment_references": set(), "shipment_ids": set(),
+    }
+    refund_ids: set[str] = set()
+    for ref in refs:
+        record = evidence[ref]
+        data = record["data"]
+        if data.get("found") is False:
+            continue
+        if record["domain"] == "order":
+            known["order_ids"].add(data["order_id"])
+        elif record["domain"] == "item":
+            known["item_ids"].update(item["item_id"] for item in data["items"])
+            known["seller_ids"].update(item["seller_id"] for item in data["items"])
+        elif record["domain"] == "payment":
+            known["payment_references"].update(p["payment_reference"] for p in data["payments"])
+        elif record["domain"] == "shipment":
+            known["shipment_ids"].add(data["shipment_id"])
+        elif record["domain"] == "refund":
+            refund_ids.update(refund["refund_id"] for refund in data["refunds"])
+    if any(not set(ids) <= known[field] for field, ids in output["affected_entities"].items()):
+        return "AFFECTED_ENTITY_WITHOUT_EVIDENCE"
+    refund_entities = known["order_ids"] | known["payment_references"] | refund_ids
+    if any(line["entity_id"] not in refund_entities for line in lines):
+        return "REFUND_ENTITY_WITHOUT_EVIDENCE"
+    return None
 
 
 def _review_payments(
@@ -80,9 +145,14 @@ def _review_payments(
 async def solve_case(
     case: dict[str, Any], gateway: ResilientGateway, trace: TraceWriter
 ) -> dict[str, Any]:
-    """Coordinate the order, payment and payment-policy checks."""
+    """Route a complaint, resolve it from MCP evidence, and verify the draft."""
     case_id = case["case_id"]
-    evidence_refs: list[str] = []
+    evidence: dict[str, dict[str, Any]] = {}
+    entities: dict[str, list[str]] = {
+        "order_ids": [], "item_ids": [], "seller_ids": [],
+        "payment_references": [], "shipment_ids": [],
+    }
+    conflicts: list[dict[str, Any]] = []
 
     def assign(agent: str, code: str) -> None:
         trace.emit(case_id=case_id, event_type="task_assigned", actor="coordinator",
@@ -93,100 +163,225 @@ async def solve_case(
                    decision_code=code, evidence_refs=refs)
 
     async def read(agent: str, tool: str, **args: str) -> dict[str, Any]:
-        evidence = await gateway.call(tool, case_id=case_id, **args)
-        ref = evidence["evidence_ref"]
+        record = await gateway.call(tool, case_id=case_id, **args)
+        ref = record["evidence_ref"]
+        evidence[ref] = record
         trace.emit(case_id=case_id, event_type="tool_result_consumed", actor=agent,
                    tool_name=tool, evidence_refs=[ref])
-        evidence_refs.append(ref)
-        return evidence["data"]
+        return record["data"]
+
+    async def read_policy(topic: str) -> dict[str, Any]:
+        assign("policy-agent", f"CHECK_{topic.upper()}_POLICY")
+        policy = await read("policy-agent", "get_policy", topic=topic)
+        handoff("policy-agent", f"{topic.upper()}_POLICY_READ", list(evidence)[-1:])
+        return policy
 
     def unresolved(reason: str) -> dict[str, Any]:
-        return insufficient_evidence_output(case_id, reason=reason, evidence_refs=evidence_refs)
+        output = insufficient_evidence_output(case_id, reason=reason, evidence_refs=evidence)
+        output["data_conflicts"] = conflicts
+        return output
 
-    order_ids = case["referenced_order_ids"]
-    if not order_ids:
-        return unresolved("ORDER_REFERENCE_MISSING")
-    order_id = order_ids[0]
+    def resolved(
+        issue: str,
+        *,
+        status: str,
+        actions: list[str],
+        parties: list[dict[str, str | None]],
+        refunds: list[tuple[str, int]],
+        rule: str,
+    ) -> dict[str, Any]:
+        total = sum(amount for _, amount in refunds)
+        if len(refunds) > 10:
+            refunds = [(entities["order_ids"][0], total)]
+        return {
+            "schema_version": OUTPUT_SCHEMA_VERSION,
+            "case_id": case_id,
+            "assessment": {
+                "primary_issue": issue, "case_status": status, "confidence": 0.95,
+            },
+            "affected_entities": entities,
+            "root_cause_analysis": {
+                "ranked_causes": [{"cause_code": issue.upper(), "rank": 1}],
+                "responsible_parties": parties,
+            },
+            "evidence_refs": list(evidence),
+            "data_conflicts": conflicts,
+            "financial_resolution": {
+                "currency": "BRL",
+                "recommended_refund_brl": total / 100,
+                "refund_lines": [
+                    {"reason_code": rule.upper(), "amount_brl": amount / 100, "entity_id": entity}
+                    for entity, amount in refunds
+                ],
+            },
+            "resolution_actions": actions,
+        }
 
-    assign("order-agent", "LOOKUP_ORDER")
-    order = await read("order-agent", "get_order", order_id=order_id)
-    if order.get("found") is False:
-        handoff("order-agent", "ORDER_NOT_FOUND", evidence_refs[:])
-        return unresolved("ORDER_NOT_FOUND")
+    async def review_shipment(
+        order_id: str, order: dict[str, Any], items: list[dict[str, Any]], nonreceipt: bool
+    ) -> dict[str, Any]:
+        assign("shipment-agent", "CHECK_DELIVERY")
+        shipment = await read("shipment-agent", "get_shipment", order_id=order_id)
+        delivered = _timestamp(shipment.get("delivered_at"))
+        estimate = _timestamp(order.get("order_estimated_delivery_date"))
+        handoff("shipment-agent", "DELIVERY_CHECKED", list(evidence)[-1:])
+        if delivered is None or estimate is None:
+            return unresolved("DELIVERY_DATES_MISSING")
+        entities["shipment_ids"] = [shipment["shipment_id"]]
 
-    # The complaint directs work to a specialist. It supplies no payment facts.
-    message = case["customer_message"].casefold()
-    if any(phrase in message for phrase in (
-        "promised date", "days late", "week late", "never received order",
-    )):
-        handoff("order-agent", "SHIPMENT_REVIEW_NEEDED", evidence_refs[:])
-        return unresolved("SHIPMENT_REVIEW_NEEDED")
-    if any(phrase in message for phrase in (
-        "where is the refund", "haven't received my refund",
-    )):
-        handoff("order-agent", "REFUND_STATUS_REVIEW_NEEDED", evidence_refs[:])
-        return unresolved("REFUND_STATUS_REVIEW_NEEDED")
+        order_delivery = _timestamp(order.get("order_delivered_customer_date"))
+        if order_delivery is not None and order_delivery != delivered:
+            sources = await read_policy("data_sources")
+            prefer_shipment = sources.get("delivery_date") == (
+                "Carrier tracking (shipment) is authoritative over the order record."
+            )
+            conflicts.append({
+                "field": "delivered_at",
+                "sources": ["order", "shipment"],
+                "selected_source": "shipment" if prefer_shipment else None,
+                "resolution_code": "PREFER_CARRIER_TRACKING" if prefer_shipment else "UNRESOLVED",
+            })
+            if not prefer_shipment:
+                return unresolved("DELIVERY_SOURCE_CONFLICT")
 
-    items = (await read("order-agent", "get_order_items", order_id=order_id))["items"]
-    handoff("order-agent", "ORDER_CHECKED", evidence_refs[:])
+        policy = await read_policy("late_delivery")
+        if not policy.get("definition"):
+            return unresolved("DELIVERY_POLICY_MISSING")
+        if nonreceipt or delivered.date() <= estimate.date():
+            return resolved("unsupported_claim", status="no_action", actions=[], parties=[],
+                            refunds=[], rule="DELIVERY_CONFIRMED")
 
-    assign("payment-agent", "CHECK_CAPTURES")
-    payments = await read("payment-agent", "get_payments", order_id=order_id)
-    captures = {
-        payment["payment_reference"]: payment
-        for payment in payments["payments"]
-        if payment["status"] == "captured" and _cents(payment["payment_value"]) > 0
-    }
-    finding = _review_payments(order_id, order["order_status"], items, captures)
-    handoff("payment-agent", finding.issue.upper() if finding else "PAYMENT_UNRESOLVED",
-            evidence_refs[-1:])
-    if finding is None:
-        return unresolved("PAYMENT_UNRESOLVED")
+        handed = _timestamp(shipment.get("handed_to_carrier_at"))
+        deadlines = [_timestamp(item.get("shipping_limit_date")) for item in items]
+        if handed is None or not deadlines or any(deadline is None for deadline in deadlines):
+            return unresolved("HANDOFF_DATES_MISSING")
+        if not policy.get("responsibility") or not policy.get("compensation"):
+            return unresolved("DELIVERY_POLICY_MISSING")
 
-    topic, rule = PAYMENT_RULES[finding.issue]
-    assign("policy-agent", "CHECK_PAYMENT_POLICY")
-    policy = await read("policy-agent", "get_policy", topic=topic)
-    refund_entity_supported = topic != "refund" or policy.get("refund_line_entity") == "order_id"
-    if not policy.get(rule) or not refund_entity_supported:
-        handoff("policy-agent", "PAYMENT_POLICY_UNRESOLVED", evidence_refs[-1:])
-        return unresolved("PAYMENT_POLICY_UNRESOLVED")
-    handoff("policy-agent", rule.upper(), evidence_refs[-1:])
+        latest = max(deadline for deadline in deadlines if deadline is not None)
+        if handed > latest:
+            issue = "late_delivery_seller"
+            sellers = dict.fromkeys(
+                item["seller_id"] for item, deadline in zip(items, deadlines, strict=True)
+                if deadline == latest
+            )
+            parties = [{"party_type": "seller", "party_id": seller} for seller in list(sellers)[:5]]
+        else:
+            issue = "late_delivery_logistics"
+            parties = [{"party_type": "logistics_provider", "party_id": shipment.get("carrier_id")}]
+        freight = sum(_cents(item["freight_value"]) for item in items)
+        return resolved(
+            issue, status="action_required",
+            actions=["REFUND_SHIPPING_FEE"] if freight else ["REVIEW_DELIVERY_DELAY"],
+            parties=parties, refunds=[(order_id, freight)] if freight else [],
+            rule="LATE_DELIVERY_FREIGHT",
+        )
 
-    action_required = bool(finding.refunds)
-    total_refund = sum(amount for _, amount in finding.refunds)
-    # The schema allows ten refund lines. Use one order-level line if more are needed.
-    refunds = finding.refunds if len(finding.refunds) <= 10 else [(order_id, total_refund)]
-    return {
-        "schema_version": OUTPUT_SCHEMA_VERSION,
-        "case_id": case_id,
-        "assessment": {
-            "primary_issue": finding.issue,
-            "case_status": "action_required" if action_required else "no_action",
-            "confidence": 0.95,
-        },
-        "affected_entities": {
-            "order_ids": [order["order_id"]],
-            "item_ids": list(dict.fromkeys(item["item_id"] for item in items))[:20],
-            "seller_ids": list(dict.fromkeys(item["seller_id"] for item in items))[:20],
-            "payment_references": list(captures)[:20],
-            "shipment_ids": [],
-        },
-        "root_cause_analysis": {
-            "ranked_causes": [{"cause_code": finding.issue.upper(), "rank": 1}],
-            "responsible_parties": (
-                [{"party_type": PAYMENT_PARTIES[finding.issue], "party_id": None}]
-                if action_required else []
-            ),
-        },
-        "evidence_refs": evidence_refs,
-        "data_conflicts": [],
-        "financial_resolution": {
-            "currency": "BRL",
-            "recommended_refund_brl": total_refund / 100,
-            "refund_lines": [
-                {"reason_code": rule.upper(), "amount_brl": amount / 100, "entity_id": entity_id}
-                for entity_id, amount in refunds
-            ],
-        },
-        "resolution_actions": ["ISSUE_REFUND"] if action_required else [],
-    }
+    async def review_refund(order_id: str) -> dict[str, Any]:
+        assign("refund-agent", "CHECK_REFUND_STATUS")
+        data = await read("refund-agent", "get_refunds", order_id=order_id)
+        rows = data["refunds"]
+        handoff("refund-agent", "REFUND_STATUS_READ" if rows else "REFUND_NOT_FOUND",
+                list(evidence)[-1:])
+        if not rows:
+            return unresolved("REFUND_RECORD_MISSING")
+
+        # Use the latest attempt so an earlier failed attempt does not trigger a second refund.
+        oldest = datetime.min.replace(tzinfo=UTC)
+        refund = max(rows, key=lambda row: _timestamp(row.get("requested_at")) or oldest)
+        policy = await read_policy("refund_sla")
+        if refund["status"] == "failed" and policy.get("failed_refund"):
+            amount = _cents(refund["amount"])
+            if amount <= 0:
+                return unresolved("FAILED_REFUND_AMOUNT_MISSING")
+            return resolved(
+                "refund_failed", status="action_required", actions=["REISSUE_REFUND"],
+                parties=[{"party_type": "payment_provider", "party_id": refund.get("provider_id")}],
+                refunds=[(refund["refund_id"], amount)], rule="FAILED_REFUND",
+            )
+
+        requested = _timestamp(refund.get("requested_at"))
+        received = _timestamp(case.get("received_at"))
+        expected_by = _timestamp(refund.get("expected_by"))
+        days = policy.get("processing_days")
+        if (
+            refund["status"] == "pending" and policy.get("pending_within_sla")
+            and requested is not None and received is not None
+            and isinstance(days, int) and days >= 0
+            and requested <= received <= requested + timedelta(days=days)
+            and (expected_by is None or received <= expected_by)
+        ):
+            return resolved(
+                "refund_pending", status="no_action", actions=["INFORM_REFUND_ETA"],
+                parties=[], refunds=[], rule="PENDING_WITHIN_SLA",
+            )
+        return unresolved("REFUND_STATUS_OR_SLA_UNRESOLVED")
+
+    async def investigate() -> dict[str, Any]:
+        order_ids = case["referenced_order_ids"]
+        if not order_ids:
+            return unresolved("ORDER_REFERENCE_MISSING")
+        order_id = order_ids[0]
+        assign("order-agent", "LOOKUP_ORDER")
+        order = await read("order-agent", "get_order", order_id=order_id)
+        if order.get("found") is False:
+            handoff("order-agent", "ORDER_NOT_FOUND", list(evidence))
+            return unresolved("ORDER_NOT_FOUND")
+        entities["order_ids"] = [order["order_id"]]
+
+        # Complaint text chooses the specialist. Findings use tool results.
+        message = case["customer_message"].casefold()
+        if any(phrase in message for phrase in (
+            "where is the refund", "haven't received my refund",
+        )):
+            handoff("order-agent", "ORDER_CHECKED", list(evidence))
+            return await review_refund(order_id)
+
+        items = (await read("order-agent", "get_order_items", order_id=order_id))["items"]
+        entities["item_ids"] = list(dict.fromkeys(item["item_id"] for item in items))[:20]
+        entities["seller_ids"] = list(dict.fromkeys(item["seller_id"] for item in items))[:20]
+        handoff("order-agent", "ORDER_CHECKED", list(evidence))
+        nonreceipt = "never received order" in message
+        if nonreceipt or any(phrase in message for phrase in (
+            "promised date", "days late", "week late",
+        )):
+            return await review_shipment(order_id, order, items, nonreceipt)
+
+        assign("payment-agent", "CHECK_CAPTURES")
+        payments = await read("payment-agent", "get_payments", order_id=order_id)
+        captures = {
+            payment["payment_reference"]: payment
+            for payment in payments["payments"]
+            if payment["status"] == "captured" and _cents(payment["payment_value"]) > 0
+        }
+        finding = _review_payments(order_id, order["order_status"], items, captures)
+        handoff("payment-agent", finding.issue.upper() if finding else "PAYMENT_UNRESOLVED",
+                list(evidence)[-1:])
+        if finding is None:
+            return unresolved("PAYMENT_UNRESOLVED")
+
+        topic, rule = PAYMENT_RULES[finding.issue]
+        policy = await read_policy(topic)
+        entity_supported = topic != "refund" or policy.get("refund_line_entity") == "order_id"
+        if not policy.get(rule) or not entity_supported:
+            return unresolved("PAYMENT_POLICY_UNRESOLVED")
+        entities["payment_references"] = list(captures)[:20]
+        needs_refund = bool(finding.refunds)
+        parties = []
+        if needs_refund:
+            parties = [{"party_type": PAYMENT_PARTIES[finding.issue], "party_id": None}]
+        return resolved(
+            finding.issue, status="action_required" if needs_refund else "no_action",
+            actions=["ISSUE_REFUND"] if needs_refund else [], parties=parties,
+            refunds=finding.refunds, rule=rule,
+        )
+
+    output = await investigate()
+    failure = _verification_failure(output, evidence)
+    if failure:
+        output = unresolved(failure)
+    trace.emit(
+        case_id=case_id, event_type="verification_completed", actor="verifier",
+        decision_code=failure or "PASS", evidence_refs=output["evidence_refs"],
+    )
+    return output
