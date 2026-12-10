@@ -94,4 +94,16 @@ Em dùng Codex để hỗ trợ viết và kiểm tra workflow ở CP2–CP4, l�
 
 ## 6. Bonus (nếu làm)
 
-Em nộp phần bắt buộc của Day 24.
+### MCP Apps · Duyệt kết quả
+
+Em mở host demo và duyệt `L3A_MOCK_001`, `L3A_MOCK_007` và `L3A_MOCK_021`. Em đánh dấu case `L3A_MOCK_021` để kiểm tra bằng chứng. Giao diện vẫn hiển thị kết quả ban đầu và ghi đánh dấu riêng. Test MCP chạy in-process kiểm metadata, HTML, liên kết evidence, mã case không hợp lệ và đánh dấu trùng. [Cách chạy MCP Apps](../../advanced/mcp_apps/README.md)
+
+![MCP Apps hiển thị kết quả và xác nhận đã đánh dấu case](../../advanced/mcp_apps/media/review.png)
+
+### AG-UI · Timeline và chat
+
+Em chạy mock server với `fault=0.05` và điều tra `L3A_MOCK_021`. Trong lượt chụp ảnh, `get_order` và lần gọi `get_policy` cuối mỗi tool retry 1 lần rồi thành công. Timeline báo hoàn tất. Khi em hỏi “Hoàn bao nhiêu?”, chat trả lời **14,10 BRL** từ output đã có. Test kiểm thứ tự SSE, áp dụng JSON Patch, hỏi trong cùng thread và kết thúc bằng `RUN_ERROR` khi solver lỗi. [Cách chạy AG-UI](../../advanced/ag_ui/README.md)
+
+![AG-UI hiển thị hai lượt retry, timeline và câu trả lời về tiền hoàn](../../advanced/ag_ui/media/timeline-chat.png)
+
+Em dùng Codex để hỗ trợ triển khai, kiểm thử và chụp ảnh hai bài bonus.

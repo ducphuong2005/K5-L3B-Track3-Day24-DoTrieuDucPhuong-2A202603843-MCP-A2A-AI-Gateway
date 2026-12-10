@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Case Review · Day 24</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f8f5;color:#183229;font:15px system-ui}
+header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:15px 26px;background:#183c2d;color:white}
+h1{margin:0;font-size:20px;letter-spacing:-.03em}label{display:flex;gap:9px;align-items:center}
+select{background:white;border:0;border-radius:7px;padding:7px;font:inherit}
+iframe{width:100%;min-height:480px;border:0;display:block}
+#host-status{padding:0 26px}
+</style>
+</head>
+<body>
+<header><h1>Duyệt kết quả · Day 24</h1><label>Chọn case <select id="case" disabled></select></label></header>
+<p id="host-status" role="status"></p>
+<iframe id="review" title="MCP App duyệt case" sandbox="allow-scripts"></iframe>
+<script>
+"use strict";
+const frame = document.querySelector("#review");
+const picker = document.querySelector("#case");
+const status = document.querySelector("#host-status");
+let initialized = false;
+let revision = 0;
+
+function post(body) { frame.contentWindow.postMessage({jsonrpc: "2.0", ...body}, "*"); }
+
+async function call(name, args = {}) {
+  const response = await fetch("/call", {method: "POST",
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, arguments: args})});
+  if (!response.ok) throw new Error("Host không kết nối được với server duyệt.");
+  return response.json();
+}
+
+async function choose() {
+  if (!initialized || !picker.value) return;
+  const token = ++revision;
+  const args = {case_id: picker.value};
+  post({method: "ui/notifications/tool-input", params: {arguments: args}});
+  try {
+    const result = await call("review_case", args);
+    if (token === revision) post({method: "ui/notifications/tool-result", params: result});
+  } catch (error) {
+    if (token === revision) status.textContent = error.message;
+  }
+}
+
+window.addEventListener("message", async event => {
+  if (event.source !== frame.contentWindow || event.data?.jsonrpc !== "2.0") return;
+  const request = event.data;
+  if (request.method === "ui/initialize") {
+    post({id: request.id, result: {protocolVersion: "2026-01-26",
+      hostInfo: {name: "Day 24 Local Host", version: "1.0.0"},
+      hostCapabilities: {serverTools: {}}, hostContext: {displayMode: "inline"}}});
+  } else if (request.method === "ui/notifications/initialized") {
+    initialized = true;
+    picker.disabled = !picker.value;
+    await choose();
+  } else if (request.method === "ui/notifications/size-changed") {
+    const height = Number(request.params?.height);
+    if (Number.isFinite(height)) frame.style.height = Math.min(4000, Math.max(480, height)) + "px";
+  } else if (request.method === "tools/call" && request.params?.name === "flag_case") {
+    try {
+      post({id: request.id, result: await call("flag_case", request.params.arguments)});
+    } catch (error) {
+      post({id: request.id, error: {code: -32000, message: error.message}});
+    }
+  }
+});
+
+picker.addEventListener("change", choose);
+Promise.all([call("list_cases"), fetch("/ui")]).then(async ([list, ui]) => {
+  if (!ui.ok || list.isError) throw new Error("Không đọc được MCP App.");
+  for (const id of list.structuredContent.case_ids) picker.add(new Option(id, id));
+  if (!picker.value) status.textContent = "Hãy chạy day24 run để tạo kết quả trước.";
+  frame.srcdoc = await ui.text();
+}).catch(error => { status.textContent = error.message; });
+</script>
+</body>
+</html>

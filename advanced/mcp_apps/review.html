@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duyệt case</title>
+<style>
+:root{color-scheme:light;font:15px system-ui;color:#14251e;background:#f6f8f5}
+*{box-sizing:border-box}body{margin:0;padding:26px}main{display:grid;gap:16px}
+h1,h2,p{margin:0}h1{font-size:29px;letter-spacing:-.05em}
+h2{font-size:17px;margin-bottom:11px}
+small,label{color:#4e665a}
+.summary,.panel{background:#fff;border:1px solid #dbe6dd;border-radius:15px;padding:18px}
+.metrics,.columns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.columns{grid-template-columns:1fr 1fr}.metric{padding-top:8px}.metric b{display:block;overflow-wrap:anywhere}
+ul{padding:0;list-style:none;margin:0}li{border-top:1px solid #e9eee9;padding:8px 0;font-size:13px;overflow-wrap:anywhere}
+li:first-child{border-top:0}li small{display:block;margin-top:3px}
+.controls{display:flex;flex-wrap:wrap;align-items:end;gap:8px}label{display:grid;gap:4px}
+button,select{font:inherit;border:1px solid #9caea4;border-radius:8px;padding:8px;background:white}
+button{background:#15593d;color:white;border-color:#15593d;cursor:pointer}button:disabled{opacity:.6;cursor:default}
+#notice{min-height:19px;color:#15593d}.empty{color:#4e665a;font-size:13px}
+@media(max-width:690px){body{padding:13px}.metrics,.columns{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+  <div class="summary">
+    <h1 id="case-title">Duyệt kết quả điều tra</h1>
+    <div class="metrics">
+      <div class="metric"><small>Kết luận</small><b id="issue">—</b></div>
+      <div class="metric"><small>Tiền hoàn</small><b id="refund">—</b></div>
+      <div class="metric"><small>Độ tin cậy</small><b id="confidence">—</b></div>
+    </div>
+    <p id="case-status"></p>
+  </div>
+  <div class="panel">
+    <div class="controls">
+      <label>Lý do đánh dấu
+        <select id="reason">
+          <option value="VERIFY_EVIDENCE">Kiểm tra bằng chứng</option>
+          <option value="VERIFY_REFUND">Kiểm tra tiền hoàn</option>
+          <option value="SOURCE_CONFLICT">Đối chiếu nguồn</option>
+        </select>
+      </label>
+      <button id="flag" disabled>Đánh dấu để duyệt</button>
+      <p id="notice" role="status"></p>
+    </div>
+  </div>
+  <div class="columns">
+    <div class="panel"><h2>Trách nhiệm và tiền hoàn</h2><ul id="resolution"></ul></div>
+    <div class="panel"><h2>Xung đột nguồn</h2><ul id="conflicts"></ul></div>
+    <div class="panel"><h2>Nhật ký điều tra</h2><ul id="timeline"></ul></div>
+    <div class="panel"><h2>Liên kết bằng chứng</h2><ul id="evidence"></ul></div>
+  </div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const pending = new Map();
+let nextId = 0;
+let displayedCase = null;
+
+function send(method, params, request = false) {
+  const message = {jsonrpc: "2.0", method, params};
+  if (!request) {
+    window.parent.postMessage(message, "*");
+    return;
+  }
+  const id = ++nextId;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Host không phản hồi."));
+    }, 10000);
+    pending.set(id, {resolve, reject, timer});
+    window.parent.postMessage({...message, id}, "*");
+  });
+}
+
+const money = amount => new Intl.NumberFormat("vi-VN", {
+  style: "currency", currency: "BRL", currencyDisplay: "code"
+}).format(amount);
+
+function fill(id, rows, empty) {
+  const list = byId(id);
+  list.replaceChildren();
+  for (const [title, detail] of rows.length ? rows : [[empty, ""]]) {
+    const item = document.createElement("li");
+    item.textContent = title;
+    if (!rows.length) item.className = "empty";
+    if (detail) {
+      const meta = document.createElement("small");
+      meta.textContent = detail;
+      item.append(meta);
+    }
+    list.append(item);
+  }
+}
+
+function render(result) {
+  if (!result || result.isError || !result.structuredContent) {
+    byId("notice").textContent = "Không đọc được kết quả của case.";
+    return;
+  }
+  const data = result.structuredContent;
+  const financial = data.financial_resolution;
+  displayedCase = data.case_id;
+  byId("flag").disabled = false;
+  byId("notice").textContent = "";
+  byId("case-title").textContent = data.case_id;
+  byId("issue").textContent = data.assessment.primary_issue;
+  byId("confidence").textContent = new Intl.NumberFormat("vi-VN", {
+    style: "percent"
+  }).format(data.assessment.confidence);
+  byId("refund").textContent = money(financial.recommended_refund_brl);
+  byId("case-status").textContent = data.assessment.case_status;
+  fill("resolution", [
+    ...data.responsible_parties.map(p => [p.party_type, p.party_id || ""]),
+    ...financial.refund_lines.map(l => [money(l.amount_brl), l.reason_code])
+  ], "Không có khoản hoàn hoặc bên được chỉ định.");
+  fill("conflicts", data.data_conflicts.map(c => [
+    c.field, c.sources.join(" / ") + " → " + (c.selected_source || "chưa chọn")
+  ]), "Không có xung đột nguồn.");
+  fill("timeline", data.timeline.map(e => [
+    e.actor + " · " + e.event_type,
+    [e.tool_name, e.decision_code, e.occurred_at].filter(Boolean).join(" · ")
+  ]), "Không có sự kiện trace.");
+  fill("evidence", data.evidence_refs.map(ref => [
+    ref.evidence_ref, ref.linked ? ref.agents.join(", ") : "Không liên kết"
+  ]), "Không có bằng chứng.");
+}
+
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+  const message = event.data;
+  if (pending.has(message.id)) {
+    const {resolve, reject, timer} = pending.get(message.id);
+    pending.delete(message.id);
+    clearTimeout(timer);
+    if (message.error) reject(new Error(message.error.message));
+    else resolve(message.result);
+  }
+  if (message.method === "ui/notifications/tool-input") {
+    displayedCase = null;
+    byId("flag").disabled = true;
+    byId("notice").textContent = "Đang tải case…";
+  }
+  if (message.method === "ui/notifications/tool-result") render(message.params);
+});
+
+byId("flag").addEventListener("click", async () => {
+  const caseId = displayedCase;
+  if (!caseId) return;
+  byId("flag").disabled = true;
+  try {
+    const result = await send("tools/call", {name: "flag_case", arguments: {
+      case_id: caseId, reason_code: byId("reason").value
+    }}, true);
+    if (result.isError) throw new Error("Không thể lưu đánh dấu.");
+    if (caseId === displayedCase) byId("notice").textContent = result.structuredContent.created
+      ? "Đã đánh dấu case." : "Case đã có đánh dấu này.";
+  } catch (error) {
+    if (caseId === displayedCase) byId("notice").textContent = error.message;
+  } finally {
+    if (caseId === displayedCase) byId("flag").disabled = false;
+  }
+});
+
+if (window.parent !== window) {
+  send("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: {name: "Case Review", version: "1.0.0"},
+    appCapabilities: {}
+  }, true).then(() => {
+    send("ui/notifications/initialized", {});
+    new ResizeObserver(() => send("ui/notifications/size-changed", {
+      width: document.body.scrollWidth, height: document.body.scrollHeight
+    })).observe(document.querySelector("main"));
+  }).catch(error => { byId("notice").textContent = error.message; });
+}
+</script>
+</body>
+</html>

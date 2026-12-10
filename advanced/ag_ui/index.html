@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Điều tra trực tiếp · Day 24</title>
+<style>
+:root{color-scheme:light;font:15px system-ui;color:#202145;background:#f6f6fb}
+*{box-sizing:border-box}body{margin:0}main{width:min(1240px,100%);margin:auto;padding:36px 25px}
+header{display:flex;justify-content:space-between;align-items:end;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(29px,5vw,43px);letter-spacing:-.06em}h2{font-size:20px}h3{font-size:14px}
+label{display:grid;gap:4px;font-size:13px;font-weight:650;color:#545674}
+form{display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+input,button{font:inherit;padding:9px 12px;border-radius:9px;border:1px solid #bfc2d8;background:white;color:inherit}
+button{background:#4741a1;color:white;border-color:#4741a1;cursor:pointer;font-weight:600}
+button:disabled{opacity:.48;cursor:default}
+.workspace{display:grid;grid-template-columns:1.08fr .92fr;gap:15px;align-items:start}
+.panel{background:white;border:1px solid #e0e0ef;border-radius:16px;padding:17px;min-width:0}
+.panel-title{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:13px}
+#state{background:#edeafc;color:#393486;border-radius:30px;padding:5px 10px;font-size:13px}
+#tools{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 14px}
+.tool{font:12px ui-monospace,monospace;overflow-wrap:anywhere;padding:5px 7px;border-radius:6px;background:#f2f1fb}
+.tool.retry{background:#fff1cc;color:#674700;font-weight:650}
+ol{list-style:none;padding:0;margin:0}li{border-top:1px solid #eeedf5;padding:7px 0;font-size:13px;overflow-wrap:anywhere}
+li b{display:block}small{color:#53566e}
+#messages{display:flex;flex-direction:column;gap:10px;margin-bottom:12px;min-height:126px}
+.bubble{white-space:pre-wrap;overflow-wrap:anywhere;border-radius:10px;padding:10px;background:#efeff9}
+.bubble.user{background:#4741a1;color:white;margin-left:10%}.bubble.assistant{margin-right:10%}
+#question{flex:1;min-width:170px}
+#result{margin:0 0 12px;background:#eeedf9;padding:10px;border-radius:10px;overflow-wrap:anywhere}
+#stream-error{min-height:22px;color:#9a2942;margin-top:8px}
+@media(max-width:770px){main{padding:22px 13px}.workspace{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Điều tra trực tiếp</h1>
+    <form id="investigation">
+      <label>Mã case <input id="case-id" list="cases" required placeholder="L3A_MOCK_001"></label>
+      <datalist id="cases"></datalist>
+      <button id="start">Chạy điều tra</button>
+    </form>
+  </header>
+  <div class="workspace">
+    <section class="panel" aria-label="Timeline điều tra">
+      <div class="panel-title"><h2>Timeline điều tra</h2><span id="state" role="status">Chờ chọn case</span></div>
+      <h3>Lời gọi MCP</h3>
+      <div id="tools"></div>
+      <ol id="timeline" aria-label="Sự kiện"></ol>
+    </section>
+    <section class="panel" aria-label="Hỏi về kết quả">
+      <div class="panel-title"><h2>Hỏi về kết quả</h2></div>
+      <p id="result" hidden></p>
+      <div id="messages" role="log"></div>
+      <form id="chat">
+        <input id="question" aria-label="Câu hỏi" required placeholder="Ví dụ: Hoàn bao nhiêu?" disabled>
+        <button id="ask" disabled>Gửi</button>
+      </form>
+      <p id="stream-error" role="alert"></p>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const find = id => document.getElementById(id);
+const tools = new Map();
+const messages = new Map();
+let state = {timeline: [], output: null};
+let threadId = null;
+let busy = false;
+
+function bubble(role, text) {
+  const item = document.createElement("p");
+  item.className = "bubble " + role;
+  item.textContent = text;
+  find("messages").append(item);
+  return item;
+}
+
+function renderState() {
+  find("state").textContent = state.status === "done" ? "Hoàn tất" : "Đang điều tra";
+  const list = find("timeline");
+  list.replaceChildren();
+  for (const event of state.timeline) {
+    const item = document.createElement("li");
+    const title = document.createElement("b");
+    title.textContent = event.actor + " · " + event.event_type;
+    const detail = document.createElement("small");
+    const time = new Date(event.occurred_at).toLocaleTimeString("vi-VN");
+    detail.textContent = [time, event.tool_name, event.decision_code].filter(Boolean).join(" · ");
+    item.append(title, detail);
+    list.append(item);
+  }
+  if (state.output) {
+    const out = state.output;
+    find("result").hidden = false;
+    find("result").textContent = out.case_id + " · " + out.assessment.primary_issue + " · "
+      + out.financial_resolution.recommended_refund_brl.toFixed(2) + " BRL";
+  }
+}
+
+function applyPatch(patch) {
+  if (patch.op === "add" && patch.path === "/timeline/-") state.timeline.push(patch.value);
+  else if (patch.op === "replace" && patch.path === "/output") state.output = patch.value;
+  else if (patch.op === "replace" && patch.path === "/status") state.status = patch.value;
+  else throw new Error("Thay đổi trạng thái không được hỗ trợ.");
+}
+
+function handle(event) {
+  if (event.type === "STATE_SNAPSHOT") { state = event.snapshot; renderState(); }
+  if (event.type === "STATE_DELTA") { event.delta.forEach(applyPatch); renderState(); }
+  if (event.type === "TOOL_CALL_START") {
+    const tag = document.createElement("span");
+    tag.className = "tool";
+    tag.textContent = event.toolCallName + " · đang gọi";
+    find("tools").append(tag);
+    tools.set(event.toolCallId, {tag, name: event.toolCallName});
+  }
+  if (event.type === "TOOL_CALL_RESULT" && tools.has(event.toolCallId)) {
+    const call = tools.get(event.toolCallId);
+    const summary = JSON.parse(event.content);
+    const retry = summary.retries ? " · retry " + summary.retries : "";
+    call.tag.textContent = call.name + (summary.status === "ok" ? " · xong" : " · lỗi") + retry;
+    if (retry) call.tag.classList.add("retry");
+  }
+  if (event.type === "TEXT_MESSAGE_START") messages.set(event.messageId, bubble("assistant", ""));
+  if (event.type === "TEXT_MESSAGE_CONTENT") messages.get(event.messageId).textContent += event.delta;
+  if (event.type === "RUN_ERROR") throw new Error(event.message);
+}
+
+async function stream(mode, userText) {
+  const response = await fetch("/ag-ui", {method: "POST", headers: {
+    "Content-Type": "application/json", "Accept": "text/event-stream"
+  }, body: JSON.stringify({
+    threadId, runId: crypto.randomUUID(), state: {case_id: find("case-id").value.trim()},
+    messages: userText ? [{id: crypto.randomUUID(), role: "user", content: userText}] : [],
+    tools: [], context: [], forwardedProps: {mode}
+  })});
+  if (!response.ok || !response.body) throw new Error("Không kết nối được luồng AG-UI.");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  let finished = false;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += chunk.value;
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:"))
+          .map(line => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data) continue;
+        const event = JSON.parse(data);
+        handle(event);
+        if (event.type === "RUN_FINISHED") finished = true;
+      }
+    }
+    if (!finished) throw new Error("Luồng đã ngắt trước khi hoàn tất.");
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+}
+
+function controls() {
+  find("case-id").disabled = busy;
+  find("start").disabled = busy;
+  find("question").disabled = busy || state.status !== "done";
+  find("ask").disabled = find("question").disabled;
+}
+
+async function execute(mode, text) {
+  if (busy) return;
+  busy = true;
+  controls();
+  find("stream-error").textContent = "";
+  try { await stream(mode, text); }
+  catch (error) {
+    find("stream-error").textContent = error.message;
+    if (mode === "investigate") {
+      state.status = "error";
+      find("state").textContent = "Điều tra bị lỗi";
+    }
+  } finally {
+    busy = false;
+    controls();
+  }
+}
+
+find("investigation").addEventListener("submit", event => {
+  event.preventDefault();
+  if (busy) return;
+  threadId = crypto.randomUUID();
+  state = {timeline: [], output: null, status: "running"};
+  find("result").hidden = true;
+  find("messages").replaceChildren();
+  find("tools").replaceChildren();
+  tools.clear();
+  messages.clear();
+  renderState();
+  execute("investigate");
+});
+
+find("chat").addEventListener("submit", event => {
+  event.preventDefault();
+  const text = find("question").value.trim();
+  if (!text || busy || state.status !== "done") return;
+  find("question").value = "";
+  bubble("user", text);
+  execute("chat", text);
+});
+
+fetch("/cases").then(response => response.json()).then(data => {
+  for (const id of data.case_ids) find("cases").append(new Option(id));
+  find("case-id").value = data.case_ids[0] || "";
+}).catch(() => { find("stream-error").textContent = "Không tải được danh sách case."; });
+</script>
+</body>
+</html>
