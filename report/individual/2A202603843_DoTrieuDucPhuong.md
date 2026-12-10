@@ -57,19 +57,23 @@ Trong `duplicate_calls`, số lần gọi server giảm từ 5 xuống 2. Gatewa
 
 ## 3. Phân tích 3 case
 
-Mỗi case: lời khách nói gì, agent nào gọi tool nào, `evidence_ref` nào, kết luận và confidence.
+Các ref dưới đây lấy từ trace của lượt `final` với `fault=0`.
 
 ### 3.1 Một case `insufficient_evidence`
 
-<điền case_id và phân tích>
+**`L3A_MOCK_007`.** Khách nói đã trả tiền cho đơn nhưng chưa nhận được tin gì. Order Agent gọi `get_order` và nhận `found=false` (`ev_MOCK_an6tktigv9_9JxNnrp1haAPZhfln-hC9`). MCP xác nhận nguồn tra cứu không tìm thấy đơn. Vì vậy em chưa thể xác minh lời khai về khoản thanh toán. Output là `insufficient_evidence`, confidence **0,2**, chuyển sang kiểm tra thủ công và đề xuất hoàn **0 BRL** trong lần đánh giá này.
 
 ### 3.2 Một case có `data_conflicts`
 
-<điền case_id và phân tích>
+**`L3A_MOCK_021`.** Khách báo giao trễ 22 ngày và yêu cầu bồi thường. Order Agent gọi `get_order` (`ev_MOCK_uRgiAGTZ3f1iY0mvWfTYX_gurI8q9SlH`). Bản ghi đơn báo giao ngày 08/01/2018, còn `get_shipment` của Shipment Agent (`ev_MOCK_7HyLId4Hyu0UzpopM47bsTrsSZOmFFO2`) báo giao ngày 09/01/2018. Policy Agent gọi `get_policy` với chủ đề `data_sources` (`ev_MOCK_e2cVjXKuBT6gl7jrTMiyQQfQs8z6GuvC`) và chọn ngày trong tracking. Output ghi `shipment` là nguồn được chọn trong `data_conflicts`.
+
+So với ngày hẹn 18/12/2017, tracking cho thấy đơn giao trễ 22 ngày. Tracking ghi bàn giao lúc 18:59 ngày 29/11/2017, trước hạn 03:31 ngày 04/12/2017 từ `get_order_items` (`ev_MOCK_hcBFwIR-562c5UiUUkvViLkVCZp_9AR9`). Policy giao trễ (`ev_MOCK_CR0GdpWVZS58Sngqz9ezCf63fE6qiQzH`) quy trách nhiệm cho hãng vận chuyển và yêu cầu hoàn phí giao hàng. Output là `late_delivery_logistics`, confidence **0,95**, đề xuất hoàn **14,10 BRL**.
 
 ### 3.3 Một case bạn làm sai hoặc không chắc
 
-<điền case_id, vì sao sai hoặc không chắc, sẽ sửa thế nào>
+**`L3A_MOCK_067`.** Khách hỏi khoản hoàn cho đơn đã hủy. Ở `fault=0.2`, Refund Agent gọi `get_refunds` 3 lần và cả 3 đều trả 503. Workflow chỉ có thể trả `insufficient_evidence`, confidence **0,2**. Ở lượt `final` với `fault=0`, `get_refunds` cho thấy khoản hoàn **167,49 BRL** có trạng thái `failed` (`ev_MOCK_1HUhJZyiLZ9Is6gr-O7615dJGQdcilBL`). Policy Agent dùng `refund_sla` (`ev_MOCK_seM_oIA0Y136Dob2gyc6sLA-G233CnDN`) để đề xuất thực hiện lại khoản hoàn. Output cuối là `refund_failed`, confidence **0,95**.
+
+Điểm em muốn cải thiện là giữ lại ref của đơn khi Refund Agent hết lượt thử. Có thể dùng `gateway.try_call()` để lưu bằng chứng đã có và ghi rõ tool nào bị lỗi trước khi chuyển case sang kiểm tra thủ công.
 
 ## 4. Giới hạn
 
@@ -77,17 +81,17 @@ Bài là **mô phỏng**. Với mỗi phần, nêu một hệ quả cụ thể c
 
 | Phần mô phỏng | Hệ quả cho kết luận |
 |---|---|
-| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | <điền> |
-| Lời khiếu nại sinh từ mẫu câu | <điền> |
-| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | <điền> |
-| Chấm bằng scorer so với đáp án có sẵn | <điền> |
+| Dữ liệu theo cấu trúc Olist, có tình huống được tiêm thêm | Các ví dụ hoàn tiền và trừ trùng giúp kiểm luật của lab. Bộ 100 case chưa cho biết các lỗi này xảy ra thường xuyên tới đâu trong thực tế. |
+| Lời khiếu nại sinh từ mẫu câu | Workflow định tuyến bằng cụm từ tiếng Anh. Khi câu viết tự do, có lỗi chính tả hoặc gộp nhiều vấn đề, workflow có thể chọn sai agent. |
+| Gateway chạy local, lỗi tiêm ngẫu nhiên theo `--fault-rate` | Ở `fault=0.2`, em đo được 1 case fallback trong 100 case. Kết quả có thể khác khi nhiều dịch vụ gặp lỗi cùng lúc hoặc khi lỗi kéo dài. |
+| Chấm bằng scorer so với đáp án có sẵn | Kết quả kiểm tra cho biết bài đáp ứng schema và yêu cầu về evidence. Nó chưa cho biết người xử lý khiếu nại có đồng ý với các đề xuất trong tình huống thật hay không. |
 
 ## 5. Ghi nhận hỗ trợ
 
 AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người đã trao đổi:
 
-Em dùng Codex để hỗ trợ viết và kiểm tra workflow ở CP2–CP4, lập dự đoán, chạy thí nghiệm và trình bày số đo ở CP5. Phần thí nghiệm dựa trên `CHECKPOINTS.md`, `README.md` và `docs/resilience.md`.
+Em dùng Codex để hỗ trợ viết và kiểm tra workflow ở CP2–CP4, lập dự đoán, chạy thí nghiệm và trình bày số đo ở CP5. Ở CP6, Codex hỗ trợ đọc trace, viết phần phân tích, mô tả thiết kế và kiểm tra gói nộp. Tài liệu dùng gồm `CHECKPOINTS.md`, `README.md`, `docs/GUIDE.md`, `docs/resilience.md` và `SUBMISSION.md`.
 
 ## 6. Bonus (nếu làm)
 
-<điền: bài nào, thư mục `advanced/...`, cách chạy, ảnh chụp hoặc GIF, test>
+Em nộp phần bắt buộc của Day 24.
